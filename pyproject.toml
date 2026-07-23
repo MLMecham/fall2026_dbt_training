@@ -1,0 +1,9 @@
+[project]
+name = "fall2026-dbt-training"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "chess>=1.11.2",
+    "pyarrow>=25.0.0",
+    "zstandard>=0.25.0",
+]
