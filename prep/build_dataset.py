@@ -19,6 +19,9 @@ Design (see docs/01 + the chat that produced it):
     and no second pass are needed. A small monthly new-player panel is added the
     first time a player appears (Feb-Dec; January is the window's censored edge).
 
+Reads months already on disk in --input-dir (default data/raw); it does not
+fetch anything. Use prep/download_months.py for that.
+
 This is a ONE-TIME offline job. Run month one first, measure the output, then
 tune --cohort-fraction to hit your size target before committing to all 12.
 """
@@ -31,7 +34,6 @@ import io
 import os
 import re
 import sys
-import urllib.request
 from datetime import date, datetime
 
 import chess
@@ -54,14 +56,15 @@ PIECE_VALUES = {
 }
 
 CLK_RE = re.compile(r"\[%clk\s+(\d+):(\d+):(\d+)(?:\.\d+)?\]")
-EVENT_RE = re.compile(r"Rated\s+([A-Za-z]+)\s+game")
+
+# Event has two shapes; the speed is always the word right after "Rated":
+#   Rated Blitz game
+#   Rated Blitz tournament https://lichess.org/tournament/cp716zap
+# Matching only the `game` form silently NULLs speed_category for every arena
+# tournament game -- a material share of 2017.
+EVENT_RE = re.compile(r"Rated\s+([A-Za-z]+)\s+(?:game|tournament)")
 WHITE_RE = re.compile(r'\[White "([^"]*)"\]')
 BLACK_RE = re.compile(r'\[Black "([^"]*)"\]')
-
-LICHESS_URL = (
-    "https://database.lichess.org/standard/"
-    "lichess_db_standard_rated_{month}.pgn.zst"
-)
 
 # Lichess dumps are compressed with a large window; the decompressor must allow
 # it or it raises "Frame requires too much memory".
@@ -291,21 +294,6 @@ def month_path(input_dir: str, month: str) -> str:
     return zst
 
 
-def download_month(input_dir: str, month: str) -> str:
-    path = month_path(input_dir, month)
-    if os.path.exists(path):
-        return path
-    os.makedirs(input_dir, exist_ok=True)
-    url = LICHESS_URL.format(month=month)
-    print(f"  downloading {url}", flush=True)
-    tmp = path + ".part"
-    with urllib.request.urlopen(url) as resp, open(tmp, "wb") as out:
-        while chunk := resp.read(1 << 20):
-            out.write(chunk)
-    os.replace(tmp, path)
-    return path
-
-
 def _open_text(path: str):
     """Text stream over either a .pgn.zst (streamed) or a plain .pgn file."""
     if path.endswith(".zst"):
@@ -346,8 +334,8 @@ def default_months() -> list[str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--input-dir", default="data/raw_pgn",
-                    help="where the .pgn.zst files live / are downloaded to")
+    ap.add_argument("--input-dir", default="data/raw",
+                    help="where the .pgn.zst files live (see prep/download_months.py)")
     ap.add_argument("--output-dir", default="data/out",
                     help="where the four .parquet tables are written")
     ap.add_argument("--months", nargs="+", default=default_months(),
@@ -357,8 +345,6 @@ def main() -> int:
     ap.add_argument("--panel-fraction", type=float, default=0.0,
                     help="fraction of each month's NEW players added to the panel; "
                          "set >0 (small) to guarantee fresh cohort players per month")
-    ap.add_argument("--download", action="store_true",
-                    help="download each month from database.lichess.org if missing")
     ap.add_argument("--max-games", type=int, default=0,
                     help="stop after N games per month (0 = all); for quick dev runs")
     ap.add_argument("--progress-every", type=int, default=200_000,
@@ -412,10 +398,11 @@ def main() -> int:
             print(f"bad --months value: {month!r} (want YYYY-MM)", file=sys.stderr)
             return 2
 
-        path = download_month(args.input_dir, month) if args.download \
-            else month_path(args.input_dir, month)
+        path = month_path(args.input_dir, month)
         if not os.path.exists(path):
-            print(f"missing {path} (use --download or place the file)", file=sys.stderr)
+            print(f"missing {path}\n"
+                  f"  fetch it first:  uv run python prep/download_months.py "
+                  f"--months {month}", file=sys.stderr)
             return 2
 
         print(f"[{month}] scanning {path}", flush=True)

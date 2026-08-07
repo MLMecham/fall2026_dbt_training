@@ -7,10 +7,16 @@ for the exact schema this produces, and [`../README.md`](../README.md) for the b
 picture.
 
 ```
-  Lichess monthly PGN dumps (.pgn.zst, 2017)
+  database.lichess.org
         │
         ▼
-  prep/build_dataset.py     ← this step
+  prep/download_months.py   ← step 1 (network-bound)
+        │
+        ▼
+  data/raw/lichess_db_standard_rated_2017-*.pgn.zst
+        │
+        ▼
+  prep/build_dataset.py     ← step 2 (CPU-bound)
         │
         ▼
   data/out/{players,openings,games,moves}.parquet
@@ -18,6 +24,11 @@ picture.
         ▼
   Snowflake stage + COPY INTO  →  RAW schema   ← where students start
 ```
+
+Download and parse are **separate scripts on purpose**. The fetch is ~38 GB and
+network-bound; the parse is CPU-bound and takes hours. Splitting them means a dropped
+connection can't kill a parse that's hours in, and the download can run unattended well
+ahead of the parse.
 
 ## What the script does
 
@@ -60,12 +71,35 @@ Dependencies are managed with **uv** (`chess`, `zstandard`, `pyarrow`):
 uv sync                      # install into .venv from pyproject/uv.lock
 ```
 
-### Step 1 — one month, measure
-
-Always start with a single month to get real numbers on your machine and connection:
+### Step 0 — download the months
 
 ```bash
-uv run python prep/build_dataset.py --download \
+uv run python prep/download_months.py --months 2017-01     # one month
+uv run python prep/download_months.py                      # all of 2017 (~38 GB)
+uv run python prep/download_months.py --check              # verify what's on disk
+```
+
+Files land in `data/raw/`. The downloader is **resumable** (the server supports HTTP
+range requests, so an interrupted 4 GB transfer picks up where it stopped) and every
+completed file is **verified against Lichess's published `sha256sums.txt`** before being
+moved into place. A file sitting at its final path has been checksum-verified; anything
+still named `.part` has not. Re-run the same command to resume or repair — a partial that
+fails verification is discarded so the next run starts clean.
+
+Actual 2017 sizes, if you're budgeting disk (compressed):
+
+| Months | Each | Year total |
+|--------|------|------------|
+| Jan–Mar | 1.7–2.0 GB | **38.5 GB** |
+| Apr–Sep | 3.2–3.6 GB | |
+| Oct–Dec | 3.9–4.6 GB | |
+
+### Step 1 — one month, measure
+
+Always start with a single month to get real numbers on your machine:
+
+```bash
+uv run python prep/build_dataset.py \
     --months 2017-01 \
     --cohort-fraction 0.005 --panel-fraction 0.002 \
     --output-dir data/out
@@ -80,22 +114,21 @@ Adjust `--cohort-fraction` up or down to hit the 3–10 GB target (`kept ≈ 2 �
 cohort-fraction × total games`), then run the whole year:
 
 ```bash
-uv run python prep/build_dataset.py --download \
+uv run python prep/build_dataset.py \
     --months 2017-01 2017-02 2017-03 2017-04 2017-05 2017-06 \
             2017-07 2017-08 2017-09 2017-10 2017-11 2017-12 \
     --cohort-fraction <tuned> --panel-fraction 0.002 \
     --output-dir data/out
 ```
 
-This is a multi-hour job (download-bound once the header-first filter is in). Run it in
-the background / overnight.
+This is a multi-hour CPU-bound job. Run it in the background / overnight, with the
+downloads already complete.
 
 ### Key flags
 
 | Flag | Meaning |
 |------|---------|
-| `--download` | fetch each month from database.lichess.org if not already present |
-| `--input-dir` | where `.pgn.zst` files live (default `data/raw_pgn`) |
+| `--input-dir` | where `.pgn.zst` files live (default `data/raw`) |
 | `--output-dir` | where the four `.parquet` tables are written (default `data/out`) |
 | `--months` | months to process, **in chronological order** |
 | `--cohort-fraction` | fraction of players in the bulk cohort — the main size dial |
@@ -107,8 +140,10 @@ was validated against a sample month locally.
 
 ## Practical notes
 
-- **Download size:** 2017 months are ~15–30 GB compressed each. Process sequentially and
-  the raw files can be deleted after each month; you don't need all 12 on disk at once.
+- **Download size:** the full 2017 year is 38.5 GB compressed — 1.7 GB in February rising
+  to 4.6 GB in December. That fits on disk comfortably, so keep the raw files rather than
+  deleting each after use: the parse is the step most likely to need a re-run, and
+  re-downloading 38 GB to fix a parsing bug costs more than storing it.
 - **Memory:** the `seen` set holds every username encountered in the year (a few million)
   plus the kept-players table — expect a few hundred MB. Move rows are streamed to
   Parquet in batches, so they don't accumulate.
