@@ -6,8 +6,8 @@ dbt on top of the four `RAW` tables from
 demo shows before students do their own version.
 
 Everything here is built from the four raw tables. The 2017 data includes per-move
-**clocks** (so time analysis is in scope) but **no engine evals** (so no automated
-blunder/centipawn analysis) — see the end of doc 01.
+**clocks from April onward** (so time analysis is in scope, for nine of the twelve months)
+but **no engine evals** (so no automated blunder/centipawn analysis) — see doc 01.
 
 ## Working with the sampled data (applies to every player-level model)
 
@@ -25,6 +25,11 @@ The RAW `players` table carries two pieces of **sampling metadata** (doc 01):
 
 These two ideas — filter the cohort, mind the censored edge — recur throughout the
 marts and are called out where they bite.
+
+A third boundary, **stated openly rather than left as a trap**, is the clock window:
+`clock_seconds` is NULL for every game before **2017-04-01** (doc 01). Any model touching
+clocks filters to `played_at >= '2017-04-01'`. This affects exactly two things —
+`fct_moves.time_spent` and `mart_time_management` — and nothing else in the DAG.
 
 ## Layers
 
@@ -102,7 +107,8 @@ along as columns. `winner_player_id` / `white_score` are **derived** from the ra
 `fct_moves` window derivations: `time_spent = LAG(clock_seconds) - clock_seconds +
 increment_seconds` (remember to add the increment back!) partitioned by
 `(game_id, color)` ordered by `ply_number`; `material_swing` from `LAG(material_balance
-_after)`. These two columns are where window functions earn their keep.
+_after)`. These two columns are where window functions earn their keep. `time_spent` is
+NULL for pre-April games — `material_swing` is populated all year.
 
 ## Marts
 
@@ -134,8 +140,12 @@ ply)`), joining a move-grain fact back to a game-grain fact (grain mismatch).
 Grain: speed_category × move-number bucket (early 1–10, mid 11–30, late 30+). Fields:
 `speed_category`, `move_bucket`, `avg_time_spent_per_move`, `pct_moves_under_5s`
 (time-scramble rate), `total_moves`. *Uses `fct_moves.time_spent` (from clocks).*
+**Filters `played_at >= '2017-04-01'`** — the only mart with a date floor, because clocks
+don't exist before then. The filter is written explicitly and explained, not discovered by
+getting a wrong number.
 *Teaches:* the `LAG`-on-clock derivation, joining `fct_moves` back to `fct_games` for
-`speed_category`, multi-level aggregation.
+`speed_category`, multi-level aggregation, and scoping a model to a column's coverage
+window.
 
 **`mart_activity_by_time`** — when people play and how they do.
 Grain: hour-of-day × day-of-week. Fields: `day_of_week`, `hour_of_day`, `total_games`,
@@ -168,7 +178,13 @@ Grain: hour-of-day × day-of-week. Fields: `day_of_week`, `hour_of_day`, `total_
   `fct_games` exists in `dim_players`; every `game_id` in `fct_moves` exists in
   `fct_games`); `not_null` on surrogate keys.
 - **Marts:** custom range tests (win/retention pct ∈ [0,1]); row-count / grain sanity;
-  a guard that player-level marts contain **only** `is_cohort = TRUE` rows.
+  a guard that player-level marts contain **only** `is_cohort = TRUE` rows; a guard that
+  `mart_time_management` contains no rows dated before `2017-04-01`.
+- **Singular test — the clock window:** assert `clock_seconds IS NULL` **if and only if**
+  `played_at < '2017-04-01'`. Written as a query that should return zero rows, it fails on
+  either a stray pre-April clock or an unexpected post-April null. This is a good first
+  singular (bespoke SQL) test: the condition can't be expressed with a generic schema test,
+  and it makes a documented coverage boundary machine-checked rather than tribal knowledge.
 - **Custom macro:** `result` (`1-0`/`0-1`/`1/2-1/2`) → numeric score, reused across
   `fct_games` and the marts.
 

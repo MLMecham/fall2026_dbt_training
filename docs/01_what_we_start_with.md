@@ -13,9 +13,9 @@ table. Building those is the students' work.
 
 - **Source:** Lichess standard **rated** games, all **12 months of 2017**
   (`lichess_db_standard_rated_2017-*.pgn`).
-- **Clocks:** 2017 exports include per-move clock annotations (`[%clk]`), so move times
-  are available. Engine evals are **not** included (only a sparse minority of games ever
-  had them), so there are no Stockfish/centipawn columns.
+- **Clocks:** per-move clock annotations (`[%clk]`) appear from **April 2017 onward**, not
+  before — see "The clock window" below. Engine evals are **not** included (only a sparse
+  minority of games ever had them), so there are no Stockfish/centipawn columns.
 - **Sampled, not complete.** The full year is hundreds of GB. We keep a **player
   cohort** (plus a small monthly new-player panel) and target roughly **3–10 GB** of
   loaded tables. How the sampling works, and the two metadata columns it produces, is in
@@ -47,7 +47,38 @@ Two consequences students must respect:
   predate 2017; we can't see it.
 
 Both are honest limitations, and both are good teaching moments — the same
-"observation has boundaries" idea shows up twice.
+"observation has boundaries" idea shows up more than once, and again in the next section.
+
+## The clock window (read this before using `clock_seconds`)
+
+Lichess did not start writing per-move clock annotations into its exports until **April
+2017**. Sampling the first 3,000 movetext lines of each month:
+
+| Months | movetext carrying `[%clk]` |
+|--------|----------------------------|
+| 2017-01 … 2017-03 | 0% |
+| 2017-04 … 2017-12 | 99.5%+ |
+
+So `moves.clock_seconds` is **NULL for every game played before 2017-04-01** and populated
+for essentially every game after — roughly a quarter of the year has no move times. Nothing
+is broken and there is nothing to repair: the annotations simply do not exist in the source.
+
+Unlike the sampling caveats above, this one is **stated up front rather than left as a
+trap**, because it is not a data-quality problem to be cleaned — it is a *coverage* fact to
+be respected. There is no way to impute a clock. The only correct response is to scope the
+question:
+
+- Any model using `clock_seconds` (or anything derived from it, like time-per-move) must
+  filter to `played_at >= '2017-04-01'`, or it will report an average that silently
+  describes only the last nine months of the year.
+- The boundary is exact and testable — `clock_seconds IS NULL` if and only if
+  `played_at < '2017-04-01'`. `docs/02` turns that into a dbt test.
+- **`time_control` is unaffected.** The `600+8` header is present all year, so initial time
+  and increment are always available. Only *elapsed* time per move is missing.
+
+The blast radius is small: one core mart (`mart_time_management`) and one derived column
+(`fct_moves.time_spent`). Ratings, openings, material balance, and every other mart are
+untouched.
 
 ## Design principles
 
@@ -150,12 +181,13 @@ are parsed from the `[%clk]` annotations.
 | `castle_side` | VARCHAR | nullable; `kingside` / `queenside` |
 | `is_en_passant` | BOOLEAN | |
 | `promotion_piece` | VARCHAR | nullable; e.g. `Q` |
-| `clock_seconds` | NUMBER | clock remaining (seconds) for the moving side after this ply, from `[%clk]`; **nullable** (e.g. correspondence games). Time-spent-per-move is derived downstream via `LAG`. |
+| `clock_seconds` | NUMBER | clock remaining (seconds) for the moving side after this ply, from `[%clk]`. **NULL for all games before 2017-04-01** (see "The clock window"), and for correspondence games. Time-spent-per-move is derived downstream via `LAG`. |
 | `material_balance_after` | NUMBER | running material from white's POV after this ply (+ = white ahead), standard 1/3/3/5/9 values |
 
 > `clock_seconds` and `material_balance_after` are the workhorses of the move-level
 > marts and the window-function lessons — chart either over `ply_number` to see a game's
-> time pressure or its momentum.
+> time pressure or its momentum. `material_balance_after` is available for the whole year;
+> `clock_seconds` only from April on.
 
 ## What is deliberately NOT here
 
