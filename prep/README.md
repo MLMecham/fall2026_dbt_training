@@ -10,16 +10,22 @@ picture.
   database.lichess.org
         │
         ▼
-  prep/download_months.py   ← step 1 (network-bound)
+  prep/download_months.py   ← step 0  (network-bound, ~38 GB)
         │
         ▼
   data/raw/lichess_db_standard_rated_2017-*.pgn.zst
         │
         ▼
-  prep/build_dataset.py     ← step 2 (CPU-bound)
+  prep/census.py            ← step 1  (scan all 148M games, replay none)  ~12 min
+        │                              data/census/player_index.parquet
+        ▼
+  prep/build_dataset.py     ← step 2  (replay the kept games, 12 processes)  ~3 h
+        │                              data/out/moves/, data/work/games_*
+        ▼
+  prep/finalize.py          ← step 3  (players + openings, finish games)   ~5 min
         │
         ▼
-  data/out/{players,openings,games,moves}.parquet
+  data/out/{players,openings}.parquet + games/ + moves/
         │
         ▼
   Snowflake stage + COPY INTO  →  RAW schema   ← where students start
@@ -27,41 +33,79 @@ picture.
 
 Download and parse are **separate scripts on purpose**. The fetch is ~38 GB and
 network-bound; the parse is CPU-bound and takes hours. Splitting them means a dropped
-connection can't kill a parse that's hours in, and the download can run unattended well
-ahead of the parse.
+connection can't kill a parse that's hours in, and the fetch can run unattended well
+ahead of it.
 
-## What the script does
+## What it costs, measured on this data
 
-`build_dataset.py` makes a **single forward pass**, month by month in order, and for
-each game decides — from the header alone — whether to keep it.
+| | Rate | Whole year |
+|---|---|---|
+| Slice + header-filter a game | 14 µs (69,400 games/s) | ~36 min |
+| Replay one **kept** game | 5.2–7 ms | dominates everything |
 
-1. **Slice into games.** The compressed dump is streamed and split into per-game text
-   blocks (constant memory; the file is never fully decompressed to disk or RAM).
-2. **Header peek.** A regex pulls just the two usernames. No movetext is parsed yet.
-3. **Record first appearance.** The first time a username is seen, its
-   `first_game_month` is set to the current month, and it may be added to that month's
-   new-player panel. This happens for *every* game, so the metadata is accurate even for
-   players we mostly discard.
-4. **Keep decision.** Keep the game if **either** player is in the cohort
-   (`is_cohort`). This is what guarantees cohort players get their *complete* history
-   (every game → rating continuity → SCD2 works downstream).
-5. **Discard → next game.** If neither player is in the cohort (~99% of games), the
-   block is dropped without ever parsing the moves. This is the whole performance trick.
-6. **Keep → full replay.** For the ~1% we keep, `python-chess` replays the game to
-   derive per-ply facts: piece moved, captures + captured piece, checks/mate, castling,
-   en passant, promotion, `[%clk]` clock seconds, and a running white-POV material
-   balance. These become `moves`; one summary row becomes `games`.
+Replay is ~99% of the runtime, and it is irreducible: a streaming `chess.pgn` Visitor
+instead of the game-tree walk benchmarks at **1.05x**, verified row-identical over 12,000
+games. So the only lever is parallelism, which is why the year is split across one process
+per month.
 
-Players and openings accumulate in memory as dedup tables and are written at the end.
+Output is **337 B of Parquet per kept game** before April and **428 B** after (clocks).
+`moves` is 92% of the bytes and 68.3 rows per game.
 
-### Why the cohort sampling (the short version)
+## Why there are three steps
 
-A full year of 2017 is hundreds of GB. We keep a random **player cohort** plus a small
-monthly **new-player panel**, targeting ~3–10 GB of output. Membership is a deterministic
-hash of the username, so it's consistent across all 12 months with no pre-scan. Keeping
-a game when *either* side is in the cohort means cohort players are fully observed, while
-their opponents come along only partially — flagged `is_cohort = FALSE`. Both tiers, and
-the honest caveats, are documented in `docs/01`.
+`build_dataset.py` runs one process per month, and a month process only ever reasons about
+the single game in front of it. Two columns can't be produced that way:
+
+- **`players.first_game_month`** must be right for every player, including the ~94% who
+  are only in the data because they faced a cohort member. Their first game is usually one
+  we *discard*, so it is observable only by scanning everything.
+- **`player_id`** must be globally unique, and twelve processes each numbering from 1 would
+  collide.
+
+`census.py` resolves both up front — it reads every byte but never builds a chess board, so
+it costs about 1/13th of the parse. `finalize.py` handles the one thing left that needs
+agreement between months: `opening_id`.
+
+Both id assignments are **append-only**. Re-running after adding a month preserves every id
+already handed out, so ids already loaded into Snowflake can never shift.
+
+## How the sampling works
+
+`census.py` reports what any `--cohort-fraction` would cost before you spend the time. The
+rule is: **keep a game if either player is in the cohort.** Membership is a stable hash of
+the username, identical in every month with no coordination.
+
+That guarantees cohort players have a **complete** 2017 history (every game → rating
+continuity → SCD2 works downstream) and unavoidably pulls in **opponents** observed only
+partially, flagged `is_cohort = FALSE`. At `--cohort-fraction 0.03`:
+
+| | |
+|---|---|
+| Games in the window | 148,112,162 |
+| Kept | ~8.7 M (5.9%) |
+| `moves` rows | ~593 M |
+| Players | ~450 K, of which 26,895 are cohort |
+| New cohort players per month | 1,434–2,434 (Feb–Dec) |
+| Output | ~3.5 GB |
+
+There is no new-player panel. At 0.03 the bulk cohort alone yields well over a thousand
+newcomers a month, and a panel would make `is_cohort = TRUE` a stratified sample that
+over-weights them — a bias students can't see or correct.
+
+Because membership is a hash *threshold*, the sample is **nested** in the fraction: raising
+it only ever adds players. `--cohort-min` runs the delta, so going from 0.03 to 0.09 later
+does not redo work already on disk.
+
+## The 2017 window
+
+The window is 2017 exactly, and both passes enforce it identically — `first_game_month`
+only equals `MIN(played_at)` if they agree.
+
+Every monthly dump opens with games that *started* on the last day of the previous month
+and finished after midnight UTC. So the January file carries **10,907 games dated
+2016-12-31** (dropped, along with 93 players who appear nowhere else), and the December
+file is missing the tail of 2017-12-31 — those games landed in the 2018-01 dump we don't
+have, leaving that one day about 5% short.
 
 ## Running it
 
@@ -79,12 +123,11 @@ uv run python prep/download_months.py                      # all of 2017 (~38 GB
 uv run python prep/download_months.py --check              # verify what's on disk
 ```
 
-Files land in `data/raw/`. The downloader is **resumable** (the server supports HTTP
-range requests, so an interrupted 4 GB transfer picks up where it stopped) and every
-completed file is **verified against Lichess's published `sha256sums.txt`** before being
-moved into place. A file sitting at its final path has been checksum-verified; anything
-still named `.part` has not. Re-run the same command to resume or repair — a partial that
-fails verification is discarded so the next run starts clean.
+Files land in `data/raw/`. The downloader is **resumable** (the server supports HTTP range
+requests, so an interrupted 4 GB transfer picks up where it stopped) and every completed
+file is **verified against Lichess's published `sha256sums.txt`** before being moved into
+place. A file sitting at its final path has been checksum-verified; anything still named
+`.part` has not.
 
 Actual 2017 sizes, if you're budgeting disk (compressed):
 
@@ -94,63 +137,77 @@ Actual 2017 sizes, if you're budgeting disk (compressed):
 | Apr–Sep | 3.2–3.6 GB | |
 | Oct–Dec | 3.9–4.6 GB | |
 
-### Step 1 — one month, measure
-
-Always start with a single month to get real numbers on your machine:
+### Step 1 — census
 
 ```bash
-uv run python prep/build_dataset.py \
-    --months 2017-01 \
-    --cohort-fraction 0.005 --panel-fraction 0.002 \
-    --output-dir data/out
+uv run python prep/census.py                    # all 12 months, 12 processes
+uv run python prep/census.py --report-only      # re-size without re-scanning
 ```
 
-Watch the `scanned` / `kept` progress. When it finishes, note the `kept` count and the
-size of `data/out`. Multiply by ~12 to project the full-year size.
+Prints per-month game and player counts, then a table of what each candidate
+`--cohort-fraction` would produce. Use it to pick the fraction before step 2.
 
-### Step 2 — tune, then run all 12
-
-Adjust `--cohort-fraction` up or down to hit the 3–10 GB target (`kept ≈ 2 ×
-cohort-fraction × total games`), then run the whole year:
+### Step 2 — parse
 
 ```bash
-uv run python prep/build_dataset.py \
-    --months 2017-01 2017-02 2017-03 2017-04 2017-05 2017-06 \
-            2017-07 2017-08 2017-09 2017-10 2017-11 2017-12 \
-    --cohort-fraction <tuned> --panel-fraction 0.002 \
-    --output-dir data/out
+uv run python prep/build_dataset.py --cohort-fraction 0.03
+uv run python prep/build_dataset.py --months 2017-07 --jobs 1        # one month
+uv run python prep/build_dataset.py --cohort-min 0.03 --cohort-fraction 0.09
 ```
 
-This is a multi-hour CPU-bound job. Run it in the background / overnight, with the
-downloads already complete.
+Each month is independent, so a month that fails can be re-run alone and its `player_id`s
+still line up. `moves` parts are written straight to `data/out/moves/`; `games` lands in
+`data/work/` carrying `eco_code` and `opening_name` as text until step 3.
+
+### Step 3 — finalize
+
+```bash
+uv run python prep/finalize.py
+```
+
+Assigns `opening_id`, writes `players.parquet` and `openings.parquet`, and rewrites `games`
+into `data/out/games/`. Ends with three checks:
+
+- total `moves` rows against `SUM(games.ply_count)`
+- `clock_seconds` NULL count against the plies of pre-April and correspondence games
+- `first_game_month` against each player's earliest delivered game — exact for cohort
+  players, and it reports how many opponents have a `first_game_month` earlier than
+  anything we delivered, which is the partially-observed trap quantified
 
 ### Key flags
 
 | Flag | Meaning |
 |------|---------|
 | `--input-dir` | where `.pgn.zst` files live (default `data/raw`) |
-| `--output-dir` | where the four `.parquet` tables are written (default `data/out`) |
-| `--months` | months to process, **in chronological order** |
-| `--cohort-fraction` | fraction of players in the bulk cohort — the main size dial |
-| `--panel-fraction` | fraction of each month's *new* players added to the panel (0 = off) |
-| `--max-games` | stop after N games per month — for quick test runs |
+| `--census-dir` | where step 1's output lives (default `data/census`) |
+| `--work-dir` | staging for `games` between steps 2 and 3 (default `data/work`) |
+| `--out-dir` | the four final tables (default `data/out`) |
+| `--months` | months to process; any subset, any order |
+| `--cohort-fraction` | fraction of players whose complete history we keep — the size dial |
+| `--cohort-min` | floor for a top-up run; skips games an earlier fraction already wrote |
+| `--jobs` | months processed concurrently |
+| `--moves-rows-per-file` | rows per `moves` part (default 30M ≈ 175 MB) |
+| `--max-games` | stop after N games per month — dev runs only; it truncates histories, so `first_game_month` will not match |
 
-The reader also accepts a plain `.pgn` (not just `.pgn.zst`), which is how the pipeline
-was validated against a sample month locally.
+The reader also accepts a plain `.pgn`, not just `.pgn.zst`.
 
 ## Practical notes
 
-- **Download size:** the full 2017 year is 38.5 GB compressed — 1.7 GB in February rising
-  to 4.6 GB in December. That fits on disk comfortably, so keep the raw files rather than
-  deleting each after use: the parse is the step most likely to need a re-run, and
-  re-downloading 38 GB to fix a parsing bug costs more than storing it.
-- **Memory:** the `seen` set holds every username encountered in the year (a few million)
-  plus the kept-players table — expect a few hundred MB. Move rows are streamed to
-  Parquet in batches, so they don't accumulate.
-- **Large zstd window:** Lichess dumps use a big compression window; the script sets the
-  decompressor's `max_window_size` accordingly (otherwise decompression errors out).
-- **Output format:** Parquet (zstd-compressed). Load into Snowflake via a stage +
-  `COPY INTO`. Parquet is far smaller and faster to load than CSV at this scale.
-- **2017 speed categories:** include `Rapid` and `UltraBullet` in addition to
-  `Bullet`/`Blitz`/`Classical`/`Correspondence` — worth remembering when the dbt
-  `accepted_values` test on `speed_category` gets written.
+- **Keep the raw files.** The parse is the step most likely to need a re-run, and
+  re-downloading 38 GB to fix a parsing bug costs far more than storing it.
+- **File sizes are chosen for Snowflake.** `moves` rolls at 30M rows (~175 MB), inside the
+  100–250 MB range where `COPY INTO` parallelizes well. One 3.3 GB `moves.parquet` would
+  load through a single thread.
+- **Memory:** each month process holds the player index (~130 MB) plus its write buffers,
+  so budget ~500 MB per job. The census needs ~250 MB per job.
+- **Large zstd window:** Lichess dumps use a big compression window; the reader sets
+  `max_window_size` accordingly, or decompression errors out.
+- **2017 speed categories are six values, and the vocabulary changes mid-year.**
+  `UltraBullet` (from 2017-04-01), `Bullet`, `Blitz`, `Classical`, `Standard` (from
+  2017-11-01), `Correspondence`. On 2017-11-01 Lichess split `Classical` by estimated
+  duration at 1500 s; the shorter side became `Standard`. There is **no `Rapid`** in 2017.
+  A year-long `GROUP BY speed_category` will show Classical dropping 93% in November, which
+  is a rename, not behaviour.
+- **`Termination` is coarse.** `Normal` is two thirds of all games and covers checkmate
+  (26%), resignation (37%) and draws (3%) alike. Splitting mate from resignation requires
+  the last ply's `is_checkmate` from `moves`.

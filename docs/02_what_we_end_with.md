@@ -5,31 +5,40 @@ dbt on top of the four `RAW` tables from
 [`01_what_we_start_with.md`](01_what_we_start_with.md). It's also what the instructor
 demo shows before students do their own version.
 
-Everything here is built from the four raw tables. The 2017 data includes per-move
-**clocks from April onward** (so time analysis is in scope, for nine of the twelve months)
+Everything here is built from those four tables. The 2017 data includes per-move
+**clocks from April onward** (so time analysis is in scope for nine of the twelve months)
 but **no engine evals** (so no automated blunder/centipawn analysis) — see doc 01.
 
-## Working with the sampled data (applies to every player-level model)
+## Three boundaries that shape every model
 
-The RAW `players` table carries two pieces of **sampling metadata** (doc 01):
+The RAW tables carry three facts that decide how models must be written. All three are
+stated openly in doc 01 rather than left as traps, because none of them is a data-quality
+problem to be cleaned — they are coverage and vocabulary facts to be respected.
 
-- **`is_cohort`** — `TRUE` only for players whose *entire* 2017 history we kept. Any
-  model that computes a per-player longitudinal stat (win rate, rating trajectory,
-  retention) **must filter `is_cohort = TRUE`**, or partially-observed opponents pollute
-  the numbers (the "3 games, 100% win rate" trap). Models that only aggregate *games*
-  (opening win rates, activity by hour) use everyone.
-- **`first_game_month`** — the month we first tracked a player. Students can also derive
-  it themselves as `MIN(played_at)` per cohort player; it's honest for all players but
-  **window-censored** at `2017-01` (a January value means "already active at window
-  start," not "new to Lichess").
+**1. Sampling.** `players.is_cohort` is `TRUE` for only 26,893 of ~477,600 rows (5.6%),
+and it marks the only players whose *entire* 2017 history we kept. Any model computing a
+per-player longitudinal stat (win rate, rating trajectory, retention) **must filter
+`is_cohort = TRUE`**, or partially-observed opponents pollute the numbers — the "3 games,
+100% win rate" trap, which here is the *majority* of the dimension. Models that only
+aggregate *games* (opening win rates, activity by hour) use everyone.
 
-These two ideas — filter the cohort, mind the censored edge — recur throughout the
-marts and are called out where they bite.
+`players.first_game_month` is honest for all players but only *derivable* for cohort
+players; for opponents it predates anything we delivered. Students can reproduce it as
+`MIN(played_at)` **only** under the cohort filter.
 
-A third boundary, **stated openly rather than left as a trap**, is the clock window:
-`clock_seconds` is NULL for every game before **2017-04-01** (doc 01). Any model touching
-clocks filters to `played_at >= '2017-04-01'`. This affects exactly two things —
-`fct_moves.time_spent` and `mart_time_management` — and nothing else in the DAG.
+**2. The clock window.** `clock_seconds` is NULL before April and for every correspondence
+game, and the true cutoff follows Lichess's monthly dump (which splits on game *finish*
+time) rather than `played_at` (which is the *start*). So 2017-03-31 is a one-day grey zone
+of roughly 1,700 games that do have clocks, and no column in RAW distinguishes them. Any
+model touching clocks filters to `played_at >= '2017-04-01'`. This affects exactly two
+things — `fct_moves.time_spent` and `mart_time_management`.
+
+**3. The speed vocabulary changes mid-year.** On 2017-11-01 Lichess split `Classical` by
+estimated duration at 1500 s and renamed the shorter side `Standard`. October is 20.8%
+`Classical` / 0% `Standard`; November is 1.4% / 18.9%. **Grouping by raw
+`speed_category` across the year reports a 93% collapse in Classical that never happened.**
+Conforming it is a staging job (below), and it also puts a real discontinuity in the SCD2
+rating module.
 
 ## Layers
 
@@ -38,12 +47,12 @@ clocks filters to `played_at >= '2017-04-01'`. This affects exactly two things �
    players   openings   games   moves
       │         │          │       │
       ▼         ▼          ▼       ▼
-  STAGING  (views, 1:1 with sources — cast, rename, light parse)
+  STAGING  (views, 1:1 with sources — cast, rename, light parse, conform)
    stg_players  stg_openings  stg_games  stg_moves
       │              │            │           │
       ├──────────────┴─────┐      │           │
       ▼                    ▼      ▼           ▼
-  DIMS + FACTS (the star schema)
+  DIMS + FACTS (the star schema)         + dim_pieces (seed)
    dim_players  dim_openings  dim_date/dim_time     fct_games   fct_moves
         └──────── role-playing (white & black) ────────┘  │        │
                                                            ▼        ▼
@@ -63,52 +72,94 @@ single rule is what lets dbt derive the whole lineage graph automatically.
 One model per raw table, materialized as **views**, doing light work only:
 
 - `stg_games` — cast types; split `time_control` `600+8` → `initial_seconds`,
-  `increment_seconds`; parse signed rating diffs; keep `game_id` as the key.
+  `increment_seconds`; parse signed rating diffs; derive
+  `game_url = 'https://lichess.org/' || game_id`; keep `game_id` as the key. **And conform
+  `speed_category`:** map the post-November `Standard` back onto a single year-long
+  vocabulary (or map old `Classical` forward — either way, document the choice and keep the
+  raw value alongside as `speed_category_raw`).
 - `stg_moves` — cast types and booleans; cast `clock_seconds`; preserve `ply_number`
   ordering.
-- `stg_players` — rename/cast; pass through `is_cohort` and `first_game_month`.
+- `stg_players` — rename/cast; pass through `is_cohort`, `first_game_month`, `title`.
 - `stg_openings` — rename/cast; derive `opening_family` from `opening_name`.
 
 **Tests here:** `unique`/`not_null` on `game_id`, `player_id`; `accepted_values` on
-`result`, `speed_category`, `termination`.
+`result` (**including `*`**), `speed_category` (**six values**), `termination` (**five,
+including `Unterminated`**).
+
+> The `speed_category` conforming step is the single most realistic task in the project: an
+> upstream system changed an enum partway through your history, nothing is broken, and the
+> fix is a documented mapping in staging. It's worth building the naive year-long
+> `GROUP BY` first so the 93% cliff shows up, then fixing it.
+
+## Seeds
+
+| Seed | Rows | Why it's a seed |
+|------|------|-----------------|
+| `dim_pieces` | 6 | symbol → name → point value. The values (1/3/3/5/9) are an analytical *convention*, not source data, so students choose and document them rather than inherit them. Pairs with `material_balance_after`, which already has 1/3/3/5/9 baked in — seeding different weights and reconciling by recomputing from `fct_moves.piece_captured` is the lesson that a pre-aggregated measure carries its assumptions with it. |
 
 ## Dimensions
 
 | Model | Grain | Notes / lesson |
 |-------|-------|----------------|
-| `dim_players` | one row per player | carries `is_cohort` + derived attributes (total games, W/D/L, win %, first/last seen, avg opponent Elo). **Built, not copied** from `stg_players` + facts. Per-player stats are computed over the cohort. |
-| `dim_openings` | one row per opening | adds the `opening_family` hierarchy for roll-ups. Handles the non-unique ECO wrinkle. |
-| `dim_date` | one row per calendar date | `date_key`, `day_of_week`, `is_weekend`, `month`, `quarter`, etc. Students **generate** this — it isn't in RAW. |
-| `dim_time` *(optional)* | one row per hour-of-day | companion to `dim_date` for time-of-day analysis. |
+| `dim_players` | one row per player | carries `is_cohort`, `title`, and derived attributes (total games, W/D/L, win %, first/last seen, avg opponent Elo). **Built, not copied** from `stg_players` + facts. Per-player stats are computed over the cohort. `title` is ~99.5% NULL — a sparse-attribute / `COALESCE` exercise, and a titled-vs-untitled Elo comparison. |
+| `dim_openings` | one row per opening | adds the `opening_family` hierarchy for roll-ups. Handles the non-unique ECO wrinkle (~3,000 variations over ~440 codes). |
+| `dim_date` | one row per calendar date | `date_key`, `day_of_week`, `is_weekend`, `month`, `quarter`. Students **generate** this — it isn't in RAW. Spans 2017 exactly. |
+| `dim_time` *(optional)* | one row per hour-of-day | companion for time-of-day analysis. |
 
 **Role-playing dimension:** `dim_players` is joined to `fct_games` **twice** — once as
 white, once as black. Core lesson.
 
 **Stretch — SCD Type 2 (`dim_player_rating_history`):** every game carries a player's
-Elo *at that moment* (and `rating + rating_diff` = their rating *after*), so a
-slowly-changing rating history can be reconstructed from the games stream, one
-`effective_from`/`effective_to` row per rating version. Two real subtleties make it a
-strong module: it must be partitioned **per `speed_category`** (bullet/blitz/classical
-are separate Elo pools), and it only works cleanly for **`is_cohort = TRUE`** players
-(complete histories). Enables as-of joins: "what was this player's blitz rating on
-date D?"
+Elo *going in* and their `rating_diff`, so `elo + diff` is their rating *after* — a
+slowly-changing rating history reconstructs from the games stream, one
+`effective_from`/`effective_to` row per version. Three real subtleties make it a strong
+module: it must be partitioned **per `speed_category`** (bullet/blitz/classical are
+separate Elo pools), it only works cleanly for **`is_cohort = TRUE`** players, and the
+November `Classical`→`Standard` split means a player's Classical rating series genuinely
+**discontinues** mid-history — decide whether to treat the two as one pool or two, and
+say why. Enables as-of joins: "what was this player's blitz rating on date D?"
 
 ## Facts
 
 | Model | Grain | Keys | Measures |
 |-------|-------|------|----------|
-| `fct_games` | one game | `game_id`, `white_player_id`, `black_player_id`, `opening_id`, `date_key` | `white_elo`, `black_elo`, `rating_diff`, `ply_count`, `white_score` (1/0.5/0), derived `winner_player_id`, `is_draw` |
+| `fct_games` | one game | `game_id`, `white_player_id`, `black_player_id`, `opening_id`, `tournament_id`, `date_key` | `white_elo`, `black_elo`, `rating_diff`, `ply_count`, `white_score` (1/0.5/0), derived `winner_player_id`, `is_draw`, derived `ending_type` |
 | `fct_moves` | one ply | `game_id`, `ply_number`, `player_id` | `piece_moved`, `is_capture`, `is_check`, `clock_seconds`, `material_balance_after`, and window-derived `material_swing`, `time_spent` |
 
-`fct_games` degenerate dimensions: `time_control`, `speed_category`, `termination` ride
-along as columns. `winner_player_id` / `white_score` are **derived** from the raw
-`result` string — a good custom-macro / `CASE WHEN` exercise.
+`fct_games` degenerate dimensions: `time_control`, `speed_category`, `termination`,
+`tournament_id` ride along as columns. `tournament_id` is NULL for ~83% of games (open
+play), which makes it a genuinely nullable key — a `LEFT JOIN` and NULL-safe grouping
+lesson, plus a real question: do people play worse in arena tournaments?
+
+`winner_player_id` / `white_score` are **derived** from the raw `result` string — a good
+custom-macro / `CASE WHEN` exercise. Remember `result = '*'` exists and has no winner.
+
+**`ending_type` is the interesting one.** `termination` alone can't tell you how a game
+ended: `Normal` is two thirds of games and lumps checkmate, resignation and draws. Deriving
+it needs the game's **last ply** from `fct_moves` (`is_checkmate`), which is a grain
+mismatch plus a last-row-per-partition window function:
+
+```
+checkmate     last ply has is_checkmate
+resignation   termination = 'Normal', decisive result, no mate
+draw          termination = 'Normal', result = '1/2-1/2'
+clock         termination = 'Time forfeit'   (careful: ~0.7% of these are draws)
+abandoned     termination IN ('Abandoned', 'Unterminated'), often ply_count = 0
+```
 
 `fct_moves` window derivations: `time_spent = LAG(clock_seconds) - clock_seconds +
 increment_seconds` (remember to add the increment back!) partitioned by
-`(game_id, color)` ordered by `ply_number`; `material_swing` from `LAG(material_balance
-_after)`. These two columns are where window functions earn their keep. `time_spent` is
-NULL for pre-April games — `material_swing` is populated all year.
+`(game_id, color)` ordered by `ply_number`; `material_swing` from
+`LAG(material_balance_after)`. These two columns are where window functions earn their
+keep. `time_spent` is NULL for pre-April and correspondence games; `material_swing` is
+populated all year.
+
+> **`fct_moves` is 593 M rows.** A full refresh with a window function partitioned by
+> `game_id` is the one model in this project that will make a small Snowflake warehouse
+> work for its money. That makes it the natural home for two lessons doc 03 should cover:
+> an **incremental** materialization keyed on `played_at`, and a dev-target row limit
+> (`{% if target.name == 'dev' %} where played_at >= '2017-10-01' {% endif %}`) so students
+> aren't waiting on a billion rows to iterate.
 
 ## Marts
 
@@ -124,8 +175,9 @@ Grain: opening family × rating band. Fields: `opening_family`, `rating_band`
 *Teaches:* `SUM`/`COUNT` aggregation, `CASE WHEN` bucketing, range tests (pct ∈ [0,1]).
 
 **`mart_player_performance`** — a player leaderboard. **Filters `is_cohort = TRUE`.**
-Grain: one row per cohort player. Fields: `username`, `games_played`, `wins`, `draws`,
-`losses`, `win_pct`, `avg_opponent_elo`, `net_elo_change`, `favorite_opening_family`.
+Grain: one row per cohort player. Fields: `username`, `title`, `games_played`, `wins`,
+`draws`, `losses`, `win_pct`, `avg_opponent_elo`, `net_elo_change`,
+`favorite_opening_family`.
 *Teaches:* unwinding the role-playing dimension (a player is white in some games, black
 in others), the `is_cohort` filter, aggregation. Streamlit-ready.
 
@@ -139,7 +191,7 @@ ply)`), joining a move-grain fact back to a game-grain fact (grain mismatch).
 **`mart_time_management`** — where the clock bites.
 Grain: speed_category × move-number bucket (early 1–10, mid 11–30, late 30+). Fields:
 `speed_category`, `move_bucket`, `avg_time_spent_per_move`, `pct_moves_under_5s`
-(time-scramble rate), `total_moves`. *Uses `fct_moves.time_spent` (from clocks).*
+(time-scramble rate), `total_moves`. *Uses `fct_moves.time_spent`.*
 **Filters `played_at >= '2017-04-01'`** — the only mart with a date floor, because clocks
 don't exist before then. The filter is written explicitly and explained, not discovered by
 getting a wrong number.
@@ -150,48 +202,63 @@ window.
 **`mart_activity_by_time`** — when people play and how they do.
 Grain: hour-of-day × day-of-week. Fields: `day_of_week`, `hour_of_day`, `total_games`,
 `decisive_pct`, `avg_rating`. *All players (game-level aggregate).*
-*Teaches:* using the calendar/time dimension, `is_weekend` roll-ups.
+*Teaches:* using the calendar/time dimension, `is_weekend` roll-ups. Note 2017-12-31 is
+~5% short (doc 01), so day-level volume rankings need that caveat.
 
 ### Optional / stretch
 
 - **`mart_acquisition_cohorts`** — join-month cohort analysis on `first_game_month`
-  (Feb–Dec cohorts; January is window-censored — say so). Grain: cohort month × months-
-  since-join. Fields: `cohort_month`, `months_since_first_game`, `active_players`,
-  `retention_pct`, `avg_rating`. **Filters `is_cohort = TRUE`.** *Teaches:* deriving
-  `first_game_month`, retention/rating-development cohorts, honest handling of the
-  censored edge. Pairs with the new-player panel in the source data.
+  (Feb–Dec cohorts; **January is window-censored and must be excluded** — 97% of its
+  actives are "new", and it retains 37% at month 11 against 16–18% for every real cohort,
+  which is the censoring bias made visible). Grain: cohort month × months-since-join.
+  Fields: `cohort_month`, `months_since_first_game`, `active_players`, `retention_pct`,
+  `avg_rating`. **Filters `is_cohort = TRUE`.** Cohort sizes are 1,434–2,434 players per
+  month. *Teaches:* retention cohorts and honest handling of a censored edge.
+- **`mart_checkmate_patterns`** — built on `fct_games.ending_type`: mate vs resign vs
+  timeout, mating piece, mate move-number distribution. About 26% of games end in mate.
+- **`mart_tournament_effect`** — arena games vs open play: length, decisive rate, time
+  scrambles, rating change. Exercises the nullable `tournament_id`.
 - **`mart_player_rating_trajectory`** — running Elo per cohort player across 2017 via
   window functions (per `speed_category`); pairs with the SCD module.
 - **`mart_white_advantage`** — first-move edge overall, by opening, by rating band.
-- **`mart_time_control_summary`** — bullet vs. blitz vs. classical: length, decisive
-  rate, popular openings.
+- **`mart_time_control_summary`** — bullet vs blitz vs classical: length, decisive rate,
+  popular openings.
 - **`mart_capture_dynamics`** — which pieces get traded most, capture-heavy openings,
   first-capture move number.
-- **`mart_checkmate_patterns`** — mate vs. resign vs. timeout, mating piece, mate
-  move-number distribution.
 
 ## Tests, by layer
 
-- **Staging:** `unique` + `not_null` keys; `accepted_values` on enums (`result`,
-  `speed_category`, `termination`).
+- **Staging:** `unique` + `not_null` keys; `accepted_values` on enums — `result` (four
+  values, `*` included), `speed_category` (six), `termination` (five), `piece_moved` (six),
+  `piece_captured` (five, no `K`), `promotion_piece` (four, no `P`/`K`).
 - **Dims/facts:** `relationships` (every `white_player_id`/`black_player_id` in
   `fct_games` exists in `dim_players`; every `game_id` in `fct_moves` exists in
   `fct_games`); `not_null` on surrogate keys.
 - **Marts:** custom range tests (win/retention pct ∈ [0,1]); row-count / grain sanity;
   a guard that player-level marts contain **only** `is_cohort = TRUE` rows; a guard that
   `mart_time_management` contains no rows dated before `2017-04-01`.
-- **Singular test — the clock window:** assert `clock_seconds IS NULL` **if and only if**
-  `played_at < '2017-04-01'`. Written as a query that should return zero rows, it fails on
-  either a stray pre-April clock or an unexpected post-April null. This is a good first
-  singular (bespoke SQL) test: the condition can't be expressed with a generic schema test,
-  and it makes a documented coverage boundary machine-checked rather than tribal knowledge.
-- **Custom macro:** `result` (`1-0`/`0-1`/`1/2-1/2`) → numeric score, reused across
+- **Singular test — `first_game_month`:** for `is_cohort = TRUE` players only, assert
+  `DATE_TRUNC('month', MIN(played_at)) = first_game_month`. It must return zero rows under
+  the cohort filter and will return plenty without it — which is the point, and the
+  cleanest demonstration of why the column is handed over rather than derived.
+- **Singular test — the clock window.** The tempting version, `clock_seconds IS NULL` if
+  and only if `played_at < '2017-04-01'`, **fails** on this data: correspondence games are
+  null in every month, and ~1,700 games dated 2017-03-31 have clocks because they finished
+  in April. The correct test is two one-directional assertions, each written as a query
+  returning zero rows:
+  1. no non-null `clock_seconds` on a game dated before `2017-03-31`
+  2. no null `clock_seconds` on a non-correspondence game dated `2017-04-01` or later
+
+  Getting from the naive version to this one is the lesson: a coverage boundary defined by
+  a timestamp that isn't in your data, and a test that has to be scoped honestly rather
+  than made to pass. `prep/finalize.py` runs the same check on the Parquet before load.
+- **Custom macro:** `result` (`1-0`/`0-1`/`1/2-1/2`/`*`) → numeric score, reused across
   `fct_games` and the marts.
 
 ## Optional payoff: Streamlit
 
 A read-only app on the marts: an opening win-rate explorer, a player leaderboard from
 `mart_player_performance`, a material-balance **and** clock line chart for a selected
-game from `fct_moves`, and a join-month retention curve from `mart_acquisition_cohorts`.
-Proves the mart layer did its job — a simple app queries it without re-deriving a single
-join.
+game from `fct_moves` (with a link out to `game_url` so you can replay it on Lichess),
+and a join-month retention curve from `mart_acquisition_cohorts`. Proves the mart layer
+did its job — a simple app queries it without re-deriving a single join.
