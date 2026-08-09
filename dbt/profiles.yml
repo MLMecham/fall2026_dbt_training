@@ -1,0 +1,16 @@
+# Kept in the project rather than ~/.dbt/ because DuckDB runs in-process, so there
+# is nothing secret here and the repo stays self-contained.
+fall2026_chess:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: ./chess.duckdb
+      schema: main
+      threads: 8
+      settings:
+        # fct_moves sorts 594M rows for its LAG; cap memory and give it somewhere
+        # to spill.
+        memory_limit: 12GB
+        temp_directory: ./target/duckdb_tmp
+        preserve_insertion_order: false

@@ -1,0 +1,113 @@
+version: 2
+
+# Note the shape of generic tests: Fusion requires their parameters under an
+# `arguments:` key. Older dbt (and most tutorials) put them at the top level, which
+# Fusion rejects outright rather than warning about. `config:` stays a sibling.
+
+models:
+  - name: stg_players
+    columns:
+      - name: player_id
+        data_tests: [unique, not_null]
+      - name: username
+        data_tests: [unique, not_null]
+      - name: title
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [GM, IM, FM, CM, NM, LM, WGM, WIM, WFM, WCM, WNM]
+              # 99.9% of rows are NULL, and accepted_values does not skip them.
+              config:
+                where: "title is not null"
+
+  - name: stg_openings
+    columns:
+      - name: opening_id
+        data_tests: [unique, not_null]
+      - name: eco_code
+        # Deliberately NOT unique: 3,272 named variations over 494 codes. Asserting
+        # uniqueness here is the mistake docs/01 sets up.
+        data_tests: [not_null]
+      - name: opening_family
+        data_tests: [not_null]
+
+  - name: stg_games
+    columns:
+      - name: game_id
+        data_tests: [unique, not_null]
+      - name: white_player_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_players')
+                field: player_id
+      - name: black_player_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_players')
+                field: player_id
+      - name: opening_id
+        # Nullable: ~0.3% of games are too short for Lichess to classify.
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('stg_openings')
+                field: opening_id
+      - name: result
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ['1-0', '0-1', '1/2-1/2', '*']
+      - name: termination
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [Normal, 'Time forfeit', Abandoned, Unterminated, 'Rules infraction']
+      - name: speed_category
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [UltraBullet, Bullet, Blitz, Classical, Correspondence]
+      - name: speed_category_raw
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [UltraBullet, Bullet, Blitz, Classical, Standard, Correspondence]
+      - name: played_at
+        data_tests: [not_null]
+
+  - name: stg_moves
+    columns:
+      - name: game_id
+        data_tests: [not_null]
+      - name: ply_number
+        data_tests: [not_null]
+      - name: piece_moved
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [P, N, B, R, Q, K]
+      - name: piece_captured
+        # No K: kings are never captured.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [P, N, B, R, Q]
+              config:
+                where: "piece_captured is not null"
+      - name: promotion_piece
+        # No P or K: you cannot promote to either.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [N, B, R, Q]
+              config:
+                where: "promotion_piece is not null"
+      - name: color
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [white, black]

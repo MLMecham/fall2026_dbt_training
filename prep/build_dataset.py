@@ -108,7 +108,8 @@ GAMES_WORK_SCHEMA = pa.schema(
         ("black_elo", pa.int32()),
         ("white_rating_diff", pa.int32()),
         ("black_rating_diff", pa.int32()),
-        ("played_at", pa.timestamp("s")),
+        # Microseconds, not seconds -- see the note in finalize.py's GAMES_SCHEMA.
+        ("played_at", pa.timestamp("us")),
         ("eco_code", pa.string()),          # finalize.py -> opening_id
         ("opening_name", pa.string()),      # finalize.py -> opening_id
         ("time_control", pa.string()),

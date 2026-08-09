@@ -1,0 +1,60 @@
+version: 2
+
+sources:
+  - name: raw
+    schema: raw
+    description: >
+      What the prep pipeline delivers, untouched. On Snowflake these are tables loaded
+      by COPY INTO; locally they are views over Parquet built by
+      `dbt run-operation create_raw_views`. See docs/01 for the full contract.
+    tables:
+      - name: players
+        description: One row per username seen anywhere in the sampled data.
+        columns:
+          - name: player_id
+            description: Surrogate key assigned during prep.
+          - name: is_cohort
+            description: >
+              TRUE only for the 26,893 players whose entire 2017 history was kept.
+              Any per-player longitudinal stat must filter on this.
+          - name: first_game_month
+            description: >
+              First-of-month of the player's first game anywhere in the window,
+              including games not delivered. Equals MIN(played_at) only for cohort
+              players. Window-censored at 2017-01.
+          - name: title
+            description: FIDE title or Lichess LM. ~99.9% NULL.
+
+      - name: openings
+        description: One row per distinct (eco_code, opening_name). eco_code is NOT unique.
+
+      - name: games
+        description: One row per game, 8.8M rows.
+        columns:
+          - name: game_id
+            description: >
+              Lichess slug. Case-sensitive; 'https://lichess.org/' || game_id is the URL.
+          - name: played_at
+            description: When the game STARTED. There is no finish time.
+          - name: speed_category
+            description: >
+              Six values, and the vocabulary changes: Lichess split Classical on
+              2017-11-01 and named the short side Standard.
+          - name: termination
+            description: >
+              Coarse. `Normal` is two thirds of games and covers checkmate,
+              resignation and draws alike.
+          - name: tournament_id
+            description: Arena tournament slug, NULL for ~83% of games (open play).
+
+      - name: moves
+        description: One row per ply, 594M rows.
+        columns:
+          - name: clock_seconds
+            description: >
+              NULL before the 2017-03-28 04:57:47 cutover and for every correspondence
+              game, in every month. Exactly, with no other exceptions.
+          - name: material_balance_after
+            description: >
+              Running captured material, white's POV, 1/3/3/5/9. Populated all year.
+              Counts material, not advantage -- not an engine eval.

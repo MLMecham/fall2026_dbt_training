@@ -1,0 +1,7 @@
+piece_code,piece_name,point_value,is_promotable_to
+P,Pawn,1,false
+N,Knight,3,true
+B,Bishop,3,true
+R,Rook,5,true
+Q,Queen,9,true
+K,King,0,false

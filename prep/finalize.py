@@ -65,7 +65,10 @@ GAMES_SCHEMA = pa.schema(
         ("black_elo", pa.int32()),
         ("white_rating_diff", pa.int32()),
         ("black_rating_diff", pa.int32()),
-        ("played_at", pa.timestamp("s")),
+        # Microseconds, not seconds: Parquet has no seconds unit, and the
+        # timestamp("s") encoding makes readers prune every row group when
+        # filtering this column.
+        ("played_at", pa.timestamp("us")),
         ("opening_id", pa.int64()),
         ("time_control", pa.string()),
         ("speed_category", pa.string()),
@@ -377,7 +380,7 @@ def check_moves(out_dir: str, expected_plies: int) -> None:
     for path in sorted(glob.glob(os.path.join(out_dir, "games", "*.parquet"))):
         t = pq.read_table(path, columns=["played_at", "speed_category", "ply_count"])
         pre = pc.less(t.column("played_at"),
-                      pa.scalar(CLOCKS_START, pa.timestamp("s")))
+                      pa.scalar(CLOCKS_START, pa.timestamp("us")))
         corr = pc.fill_null(pc.equal(t.column("speed_category"), "Correspondence"),
                             False)
         expect += pc.sum(pc.if_else(pc.or_(pre, corr),

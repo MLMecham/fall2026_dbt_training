@@ -1,0 +1,25 @@
+name: fall2026_chess
+version: "0.1.0"
+profile: fall2026_chess
+
+model-paths: ["models"]
+macro-paths: ["macros"]
+seed-paths: ["seeds"]
+test-paths: ["tests"]
+target-path: "target"
+clean-targets: ["target", "dbt_packages"]
+
+vars:
+  # Where prep/finalize.py wrote the RAW tables, relative to this directory.
+  # Consumed by the create_raw_views macro, not by models.
+  out_dir: "../data/out"
+
+  # The instant Lichess switched [%clk] on. Anything touching clock_seconds scopes
+  # itself past this; see docs/01. One definition, referenced everywhere.
+  clocks_start: "2017-03-28 04:57:47"
+
+models:
+  fall2026_chess:
+    staging:
+      +materialized: view
+      +schema: staging
