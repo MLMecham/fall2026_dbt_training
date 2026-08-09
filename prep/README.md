@@ -48,8 +48,8 @@ instead of the game-tree walk benchmarks at **1.05x**, verified row-identical ov
 games. So the only lever is parallelism, which is why the year is split across one process
 per month.
 
-Output is **337 B of Parquet per kept game** before April and **428 B** after (clocks).
-`moves` is 92% of the bytes and 68.3 rows per game.
+Output is **337 B of Parquet per kept game** before the clock cutover and **428 B** after.
+`moves` is 90% of the bytes and 67.5 rows per game.
 
 ## Why there are three steps
 
@@ -82,11 +82,12 @@ partially, flagged `is_cohort = FALSE`. At `--cohort-fraction 0.03`:
 | | |
 |---|---|
 | Games in the window | 148,112,162 |
-| Kept | ~8.7 M (5.9%) |
-| `moves` rows | ~593 M |
-| Players | ~450 K, of which 26,895 are cohort |
+| Kept | 8,806,641 (5.95%) |
+| `moves` rows | 594,246,076 |
+| Players | 454,586, of which 26,893 are cohort (5.92%) |
+| Openings | 3,272 pairs over 494 ECO codes |
 | New cohort players per month | 1,434–2,434 (Feb–Dec) |
-| Output | ~3.5 GB |
+| Output | 3.45 GB in 39 files |
 
 There is no new-player panel. At 0.03 the bulk cohort alone yields well over a thousand
 newcomers a month, and a panel would make `is_cohort = TRUE` a stratified sample that
@@ -169,7 +170,8 @@ Assigns `opening_id`, writes `players.parquet` and `openings.parquet`, and rewri
 into `data/out/games/`. Ends with three checks:
 
 - total `moves` rows against `SUM(games.ply_count)`
-- `clock_seconds` NULL count against the plies of pre-April and correspondence games
+- `clock_seconds` NULL count against the plies of games that started before the
+  `2017-03-28 04:57:47` clock cutover, plus every correspondence game
 - `first_game_month` against each player's earliest delivered game — exact for cohort
   players, and it reports how many opponents have a `first_game_month` earlier than
   anything we delivered, which is the partially-observed trap quantified

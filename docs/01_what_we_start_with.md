@@ -14,13 +14,13 @@ table. Building those is the students' work.
 - **Source:** Lichess standard **rated** games, all **12 months of 2017**
   (`lichess_db_standard_rated_2017-*.pgn`). **148,112,162 games** by **895,071** distinct
   players.
-- **Clocks:** per-move clock annotations (`[%clk]`) appear from **April 2017 onward**, and
+- **Clocks:** per-move clock annotations (`[%clk]`) appear from **2017-03-28 onward**, and
   never for correspondence games — see "The clock window" below. Engine evals are **not**
   included (only a sparse minority of games ever had them), so there are no
   Stockfish/centipawn columns.
 - **Sampled, not complete.** The full year is 38.5 GB compressed. We keep a **player
-  cohort** — a 3% hash sample — which yields **8.68 M games** (5.9%), **593 M** move rows,
-  and about **3.5 GB** loaded.
+  cohort** — a 3% hash sample — which yields **8,806,641 games** (5.95%), **594,246,076**
+  move rows, and **3.45 GB** loaded.
 
 ## The sampled population (read this before trusting per-player numbers)
 
@@ -33,10 +33,11 @@ has two tiers:
 | Tier | Why they're in the data | Their game history | `is_cohort` | Rows |
 |------|-------------------------|--------------------|-------------|------|
 | Cohort | hash-selected, 3% of all players | **complete** for 2017 | `TRUE` | 26,893 |
-| Opponents | faced a cohort player | **partial** | `FALSE` | ~450,700 |
+| Opponents | faced a cohort player | **partial** | `FALSE` | 427,693 |
 
-**Only 5.6% of the `players` table has a trustworthy history.** That ratio is the point:
-the trap is the common case, not an edge case.
+**Only 5.92% of the `players` table has a trustworthy history.** That ratio is the point:
+the trap is the common case, not an edge case. 27.1% of the opponents have a
+`first_game_month` earlier than any game we delivered.
 
 Three consequences students must respect:
 
@@ -61,36 +62,35 @@ each cohort player's delivered game count against the count from a full scan.
 
 ## The clock window (read this before using `clock_seconds`)
 
-Lichess did not write per-move clock annotations into its exports until **April 2017**.
-Two facts define the boundary, and the second one is not where you'd expect:
+Lichess switched per-move clock annotations on partway through **2017-03-28**, and the
+cutover is exact:
 
-**1. Correspondence games never have clocks**, in any month. They are 0.3% of games and
-carry `time_control = '-'`.
+| | |
+|---|---|
+| Latest game **without** a clock | `2017-03-28 04:57:01` |
+| Earliest game **with** a clock | `2017-03-28 04:57:47` |
 
-**2. The cutoff follows the monthly dump, not `played_at`.** Lichess splits dumps by when
-a game *finished*. A game that started 2017-03-31 and finished after midnight UTC sits in
-the April dump and **does** carry clocks:
+Before that instant no game has clocks; after it every game does, with one permanent
+exception: **correspondence games never have clocks in any month** (0.3% of games,
+`time_control = '-'`).
 
-| Games dated in March | With clocks | Without |
-|---|---|---|
-| from the March dump | 0 | all |
-| from the April dump (all dated 2017-03-31) | all | 0 |
+So the rule is an if-and-only-if:
 
-We carry the start time, not the finish time. So the boundary is exact everywhere except
-**2017-03-31**, where roughly 1,700 games have clocks and the rest do not, and no column in
-this schema can tell you which is which.
+```
+clock_seconds IS NULL  ⟺  played_at < '2017-03-28 04:57:47'
+                          OR speed_category = 'Correspondence'
+```
 
-That makes the honest statement two one-directional rules rather than an if-and-only-if:
-
-- `clock_seconds IS NOT NULL` ⟹ `played_at >= '2017-03-31'`
-- `played_at >= '2017-04-01'` AND `speed_category <> 'Correspondence'` ⟹
-  `clock_seconds IS NOT NULL`
+It holds for all **594,246,076** move rows with no exceptions: January and February are
+100% null, March is null up to the cutover, and every month from April on is null for
+exactly its correspondence plies.
 
 This is stated up front rather than left as a trap, because it is not a data-quality
 problem to be cleaned — it is a *coverage* fact to be respected. There is no way to impute
 a clock. Any model using `clock_seconds` (or anything derived from it, like time per move)
-must scope itself to `played_at >= '2017-04-01'`, or it reports an average that silently
-describes only the last nine months.
+must scope itself past the cutover, or it reports an average that silently describes only
+part of the year. Put that timestamp in one place — a dbt `var` — rather than pasting it
+into every model.
 
 **`time_control` is unaffected.** The `600+8` header is present all year, so initial time
 and increment are always available. Only *elapsed* time per move is missing.
@@ -140,23 +140,23 @@ Four tables: two lookups (`players`, `openings`), one game-grain transaction tab
 (`games`), one move-grain child table (`moves`).
 
 ### `players`
-One row per unique username seen anywhere in the sampled data. **~477,600 rows.**
+One row per unique username seen anywhere in the sampled data. **454,586 rows.**
 
 | Column | Type | Notes |
 |--------|------|-------|
 | `player_id` | NUMBER | surrogate key assigned during prep; ascends roughly with arrival |
 | `username` | VARCHAR | e.g. `BFG9k` |
-| `is_cohort` | BOOLEAN | `TRUE` ⟺ we kept **all** their 2017 games. 26,893 TRUE (5.6%). **Sampling metadata.** |
+| `is_cohort` | BOOLEAN | `TRUE` ⟺ we kept **all** their 2017 games. 26,893 TRUE (5.92%). **Sampling metadata.** |
 | `first_game_month` | DATE | first-of-month of the player's first game anywhere in our 2017 window, including games we discarded. Window-censored at `2017-01`. **Sampling metadata.** |
 | `title` | VARCHAR | `GM`, `IM`, `FM`, `CM`, `NM`, `LM`, `WGM`, `WIM`, `WFM`, `WCM`; latest non-null seen. **~99.5% NULL** |
 
-> `title` is genuinely sparse — about 700 titled players in the whole year — which makes it
+> `title` is genuinely sparse — 622 titled players out of 454,586 — which makes it
 > good material for `COALESCE`, sparse-attribute handling, and a titled-vs-untitled Elo
 > comparison. `LM` is a Lichess site honorific, not a FIDE title. No country or account age
 > exists in the PGN, and there is no true account age (hence the `first_game_month` caveat).
 
 ### `openings`
-One row per distinct `(eco_code, opening_name)` pair. **~3,000 rows.**
+One row per distinct `(eco_code, opening_name)` pair. **3,272 rows.**
 
 | Column | Type | Notes |
 |--------|------|-------|
@@ -164,13 +164,13 @@ One row per distinct `(eco_code, opening_name)` pair. **~3,000 rows.**
 | `eco_code` | VARCHAR | e.g. `C00` |
 | `opening_name` | VARCHAR | e.g. `French Defense: Normal Variation` |
 
-> **Deliberate wrinkle:** `eco_code` is **not unique** — around 3,000 named variations map
-> onto roughly 440 ECO codes, so a student who assumes ECO is the primary key will have a
+> **Deliberate wrinkle:** `eco_code` is **not unique** — 3,272 named variations map onto
+> 494 ECO codes, so a student who assumes ECO is the primary key will have a
 > `unique` test fail. The opening *family* (`French Defense`) is derivable from the text
 > before the `:` and becomes a hierarchy in `dim_openings`.
 
 ### `games`
-One row per game. The central transaction table. **8.68 M rows.**
+One row per game. The central transaction table. **8,806,641 rows.**
 
 | Column | Type | Notes |
 |--------|------|-------|
@@ -211,7 +211,7 @@ One row per game. The central transaction table. **8.68 M rows.**
 > splitting it is a staging exercise. Game *duration* isn't stored either.
 
 ### `moves`
-One row per **ply** (half-move) — the large child table, **593 M rows**.
+One row per **ply** (half-move) — the large child table, **594,246,076 rows**.
 Produced by replaying each game's SAN with `python-chess`, so captures, checks,
 castling, and promotions come from real board state, not string matching.
 
@@ -233,7 +233,7 @@ castling, and promotions come from real board state, not string matching.
 | `castle_side` | VARCHAR | nullable; `kingside` / `queenside` |
 | `is_en_passant` | BOOLEAN | |
 | `promotion_piece` | VARCHAR | nullable; `N`/`B`/`R`/`Q` — **four** values, no `P` or `K` |
-| `clock_seconds` | NUMBER | clock remaining (seconds) for the moving side after this ply. NULL before April and for correspondence — see "The clock window". Time per move is derived downstream via `LAG` |
+| `clock_seconds` | NUMBER | clock remaining (seconds) for the moving side after this ply. NULL before `2017-03-28 04:57:47` and for correspondence — see "The clock window". 21.5% of rows. Time per move is derived downstream via `LAG` |
 | `material_balance_after` | NUMBER | running material from white's POV after this ply (+ = white ahead), standard 1/3/3/5/9 values |
 
 > The three piece columns are three deliberately different domains — six values, five (no
@@ -257,7 +257,6 @@ So nobody designs a lesson around data this file doesn't contain:
 - **No draw reason.** Stalemate, threefold repetition, insufficient material and mutual
   agreement all collapse into `Normal` + `1/2-1/2`. This one is not recoverable
   downstream: SQL cannot generate legal moves.
-- **No game finish time**, which is what makes the clock boundary fuzzy on 2017-03-31.
 - **No player country or account age.**
 
 Everything the curriculum teaches is built from the four tables above.

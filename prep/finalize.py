@@ -37,7 +37,7 @@ import json
 import os
 import sys
 from collections import Counter
-from datetime import date
+from datetime import date, datetime
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -48,10 +48,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import BULK_SALT, stable_unit  # noqa: E402
 
 RUN_CONFIG = "run_config.json"
-CLOCKS_START = date(2017, 4, 1)
-# The last day whose clock coverage is ambiguous: games that started here and
-# finished after midnight UTC landed in the April dump and carry [%clk].
-GREY_DAY = date(2017, 3, 31)
+
+# Lichess switched [%clk] on mid-morning on 2017-03-28. The cutover is exact: the
+# latest game without a clock started 04:57:01 and the earliest with one started
+# 04:57:47, a 46-second gap. Before this instant no game has clocks; after it
+# every game does except correspondence, which never has them in any month.
+CLOCKS_START = datetime(2017, 3, 28, 4, 57, 47)
 
 GAMES_SCHEMA = pa.schema(
     [
@@ -368,31 +370,22 @@ def check_moves(out_dir: str, expected_plies: int) -> None:
     print(f"  SUM(games.ply_count) = {expected_plies:,}  "
           f"{'OK' if rows == expected_plies else 'MISMATCH'}")
 
-    # Clocks are absent from correspondence games always, and from every game in a
-    # pre-April DUMP -- which is not the same as a pre-April played_at. Lichess
-    # splits dumps by when a game finished, so games that started 2017-03-31 and
-    # finished after midnight UTC sit in the April dump and do carry clocks. The
-    # finish time is not a column we have, so that one day is a grey zone and the
-    # null count is bounded rather than exact.
-    lo = hi = grey = 0
+    # The rule is exact, so this is an equality rather than a bound: a move row has
+    # no clock precisely when its game started before the cutover or is
+    # correspondence.
+    expect = 0
     for path in sorted(glob.glob(os.path.join(out_dir, "games", "*.parquet"))):
         t = pq.read_table(path, columns=["played_at", "speed_category", "ply_count"])
-        day = pc.cast(t.column("played_at"), pa.date32())
+        pre = pc.less(t.column("played_at"),
+                      pa.scalar(CLOCKS_START, pa.timestamp("s")))
         corr = pc.fill_null(pc.equal(t.column("speed_category"), "Correspondence"),
                             False)
-        plies = t.column("ply_count")
-        certain = pc.or_(corr, pc.less(day, pa.scalar(GREY_DAY, pa.date32())))
-        lo += pc.sum(pc.if_else(certain, plies, 0)).as_py() or 0
-        maybe = pc.and_(pc.equal(day, pa.scalar(GREY_DAY, pa.date32())),
-                        pc.invert(corr))
-        grey += pc.sum(pc.if_else(maybe, plies, 0)).as_py() or 0
-    hi = lo + grey
-    ok = lo <= clock_nulls <= hi
+        expect += pc.sum(pc.if_else(pc.or_(pre, corr),
+                                    t.column("ply_count"), 0)).as_py() or 0
     print(f"  clock_seconds NULL = {clock_nulls:,} "
-          f"({100*clock_nulls/max(rows,1):.2f}%); expected {lo:,}..{hi:,}  "
-          f"{'OK' if ok else 'MISMATCH'}")
-    print(f"    ({grey:,} plies are on {GREY_DAY}, where coverage depends on which "
-          f"dump the game finished in)")
+          f"({100*clock_nulls/max(rows,1):.2f}%); expected {expect:,}  "
+          f"{'OK' if clock_nulls == expect else 'MISMATCH'}")
+    print(f"    (clocks start {CLOCKS_START}; correspondence never has them)")
 
 
 # --------------------------------------------------------------------------- #

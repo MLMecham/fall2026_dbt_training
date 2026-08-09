@@ -52,15 +52,15 @@ cohort** and delivers roughly **3.5 GB** across four tables:
 
 | Table | Rows |
 |-------|------|
-| `players` | ~477,600 (26,893 with complete histories) |
-| `openings` | ~3,000 |
-| `games` | 8.68 M |
-| `moves` | 593 M (one row per half-move) |
+| `players` | 454,586 (26,893 with complete histories) |
+| `openings` | 3,272 |
+| `games` | 8,806,641 |
+| `moves` | 594,246,076 (one row per half-move) |
 
 The sampling rule — keep a game if *either* player is in the cohort — is what gives cohort
 players complete 2017 histories, and it deliberately leaves everyone else partially
-observed. That distinction, plus the fact that per-move **clocks only exist from April
-2017**, shapes several models and is documented rather than hidden. See `docs/01`.
+observed. That distinction, plus the fact that per-move **clocks only exist from
+2017-03-28**, shapes several models and is documented rather than hidden. See `docs/01`.
 
 ## Docs
 
